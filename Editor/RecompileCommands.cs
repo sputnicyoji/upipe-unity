@@ -51,6 +51,7 @@ namespace Upipe.Editor
         static bool s_PendingReloadOutcome;
 
         internal static bool IsAttached => s_Attached;
+        internal static bool IsRunning => s_Status == "triggered" || s_Status == "compiling";
         internal static bool DirtySinceLastCompile => s_DirtySinceLastCompile;
 
         public static void Attach()

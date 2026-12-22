@@ -55,7 +55,7 @@ namespace Upipe.Editor
                 {
                     new CommandParameter { Name = "code", Description = "C# code to evaluate. Give either code or file." },
                     new CommandParameter { Name = "file", Description = "Path to a .cs file to evaluate instead, relative to the project root." },
-                    new CommandParameter { Name = "timeout", IsInteger = true, Description = "Timeout in seconds for the whole run (default 30)." },
+                    new CommandParameter { Name = "timeout", IsInteger = true, Description = "Timeout in seconds for the whole run (default 30); 1000 or more is read as milliseconds." },
                     new CommandParameter { Name = "dry-run", IsBool = true, Description = "Compile only and report diagnostics." },
                     // Last, so positional binding of the parameters above stays as it was.
                     new CommandParameter { Name = "timeout-ms", IsInteger = true, Description = "Timeout in milliseconds; used instead of timeout when both are given." },
@@ -63,6 +63,7 @@ namespace Upipe.Editor
                 MainThreadRequired = false,
                 WaitsForSettle = true,
                 DefaultTimeoutSeconds = 30,
+                TimeoutIsMillisecondsFrom = 1000, // the unity CLI's skill docs write `eval --timeout 15000`
                 CancellableHandler = Eval,
             });
         }

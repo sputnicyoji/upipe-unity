@@ -97,7 +97,7 @@ exec_json '{"argv":["script","eval","System.AppDomain.CurrentDomain.SetData(\"up
 "$CLI" command --project-path "$PROJECT" editor status >/dev/null 2>&1; check "cli: editor status" 0 $?
 "$CLI" command --project-path "$PROJECT" >/dev/null 2>&1; check "cli: list groups" 0 $?
 "$CLI" command --project-path "$PROJECT" editor >/dev/null 2>&1; check "cli: list editor group" 0 $?
-"$CLI" list --project-path "$PROJECT" >/dev/null 2>&1; check "cli: unity list (default full catalog)" 0 $?
+"$CLI" command --project-path "$PROJECT" >/dev/null 2>&1; check "cli: unity command lists the catalog" 0 $?
 "$CLI" command --project-path "$PROJECT" --detail compact >/dev/null 2>&1; check "cli: compact catalog" 0 $?
 "$CLI" recompile --project-path "$PROJECT" >/dev/null 2>&1; check "cli: unity recompile (no changes)" 0 $?
 check "cli: no-change recompile skipped domain reload" kept "$(exec_json '{"argv":["script","eval","return System.AppDomain.CurrentDomain.GetData(\"upipe-noop-recompile\");"]}' | json_get result)"
@@ -176,6 +176,8 @@ check "http: wrong token -> 401" 401 "$(code -H 'Authorization: Bearer wrong' "$
 check "http: Origin -> 403" 403 "$(code -H @<(auth) -H 'Origin: http://evil.example' "$URL/api/status")"
 # The CLI switches Host to localhost:<port> after a refused connection during a reload; any other Host stays refused.
 check "http: Host localhost -> 200" 200 "$(code -H @<(auth) -H "Host: localhost:$PORT" "$URL/api/status")"
+# The CLI retries on localhost, which may be ::1, with its token: nobody else may be able to answer there.
+check "http: the server answers on ::1 too" 200 "$(code -g -H @<(auth) -H "Host: localhost:$PORT" "http://[::1]:$PORT/api/status")"
 check "http: other Host -> 400" 400 "$(code -H @<(auth) -H "Host: rebind.example:$PORT" "$URL/api/status")"
 check "http: status ready" ready "$(curl -s -H @<(auth) "$URL/api/status" | json_get status)"
 check "http: status reports non-negative lastTickAgeMs" True "$(curl -s -H @<(auth) "$URL/api/status" | json_eval 'isinstance(d.get("lastTickAgeMs"), int) and d["lastTickAgeMs"] >= 0')"

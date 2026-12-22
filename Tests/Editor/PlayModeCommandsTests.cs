@@ -48,6 +48,24 @@ namespace Upipe.Editor.Tests
             Assert.Throws<CommandFailure>(() => PlayModeCommands.SetAutoTick(new JObject { ["persist"] = 1 }));
         }
 
+        // Without it every command waits for an unfocused Editor's own slow ticks, and nothing else would say why.
+        [Test]
+        public void UnityInternalsExist()
+        {
+            Assert.IsNotNull(AutoTick.SignalTick, "EditorApplication.SignalTick is gone in this Unity version");
+            Assert.IsNotNull(AutoTick.RunPostedWork, "UnitySynchronizationContext.ExecuteTasks is gone in this Unity version");
+        }
+
+        [Test]
+        public void AnUnfocusedEditorTicksFastOnlyWhileBusyOrAsked()
+        {
+            Assert.AreEqual(0, AutoTick.UnfocusedInterval(0, busy: false));
+            Assert.AreEqual(16, AutoTick.UnfocusedInterval(0, busy: true));
+            Assert.AreEqual(500, AutoTick.UnfocusedInterval(500, busy: false));
+            Assert.AreEqual(16, AutoTick.UnfocusedInterval(500, busy: true));
+            Assert.AreEqual(5, AutoTick.UnfocusedInterval(5, busy: true));
+        }
+
         [Test]
         public void AutoTickDefaultsAndSessionStatePersistence()
         {

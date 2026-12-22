@@ -91,6 +91,22 @@ namespace Upipe.Editor.Tests
             }
         }
 
+        // `unity status --until-ready` (1.0.1) waits on this field of /api/status.
+        [Test]
+        public void StatusReadsSettlingUntilSettled()
+        {
+            var saved = MainThreadQueue.CaptureTestState();
+            try
+            {
+                MainThreadQueue.ResetForTests(settled: false, coldSettled: false, lastTickUtcTicks: 0);
+                Assert.AreEqual("settling", (string)MainThreadQueue.StateFields()["status"]);
+            }
+            finally
+            {
+                MainThreadQueue.RestoreTestState(saved);
+            }
+        }
+
         [Test]
         public void LastTickAgeMsIsNullBeforePumpAndNonNegativeAfterPump()
         {
@@ -99,12 +115,13 @@ namespace Upipe.Editor.Tests
             {
                 MainThreadQueue.ResetForTests(settled: true, coldSettled: true, lastTickUtcTicks: 0);
                 Assert.IsNull(MainThreadQueue.LastTickAgeMs());
+                Assert.AreEqual("ready", (string)MainThreadQueue.StateFields()["status"]);
                 Assert.AreEqual(Newtonsoft.Json.Linq.JTokenType.Null, MainThreadQueue.StateFields()["lastTickAgeMs"].Type);
 
                 MainThreadQueue.Pump();
                 var age = MainThreadQueue.LastTickAgeMs();
                 Assert.IsTrue(age.HasValue && age.Value >= 0);
-                Assert.AreEqual(age.Value, (long)MainThreadQueue.StateFields()["lastTickAgeMs"]);
+                Assert.GreaterOrEqual((long)MainThreadQueue.StateFields()["lastTickAgeMs"], age.Value, "a later reading of the same tick");
             }
             finally
             {

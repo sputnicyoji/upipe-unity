@@ -1,50 +1,56 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Yoji
 
+using System;
+using System.Reflection;
 using System.Threading;
 using UnityEditor;
 using UnityEditorInternal;
 
 namespace Upipe.Editor
 {
-    // `editor set_auto_tick`: while the Editor is unfocused, a timer posts a tick to the main thread every interval;
-    // the tick drains MainThreadQueue and asks for a player-loop update. The timer is paused while the Editor has focus.
-    // Measured on macOS with 2022.3.62, the posts run on the Editor's own unfocused tick, so this neither shortens
-    // queue waits nor advances a game that Run In Background=false holds at frame 1; it is here because the CLI's
-    // play-mode recipe calls it.
+    // Keeps an unfocused Editor awake while there is work. Left alone it ticks only about 6 times a second (macOS,
+    // 2022.3.62), and queued commands, awaits in scripts, test runs and recompiles all advance one step per tick.
+    // A timer asks for ticks while the server is busy, or all the time after `editor set_auto_tick`.
     internal static class AutoTick
     {
         // Interval in ms kept across domain reloads; 0 when off or not persisted.
         internal const string IntervalKey = "Upipe.AutoTick.IntervalMs";
+        const int BusyIntervalMs = 16;
 
-        static SynchronizationContext s_MainContext;
+        // Any thread: asks Unity to run an Editor tick now.
+        // shortcut: an internal Unity method; null if a Unity upgrade renames it, and then waits take as long as Unity's
+        // own ticks. UnityInternalsExist fails when that happens: look for the new name. The same goes for RunPostedWork.
+        internal static readonly Action SignalTick = (Action)typeof(EditorApplication)
+            .GetMethod("SignalTick", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)
+            ?.CreateDelegate(typeof(Action));
+
+        // Main thread: runs what awaits posted. An unfocused Editor does this only about 16 times a second, however often it ticks.
+        internal static readonly Action RunPostedWork = (Action)typeof(UnityEngine.Application).Assembly
+            .GetType("UnityEngine.UnitySynchronizationContext")
+            ?.GetMethod("ExecuteTasks", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null)
+            ?.CreateDelegate(typeof(Action));
+
         static Timer s_Timer;
-        static bool s_Focused;
-        static bool s_Attached;
-        // 1 while a posted tick has not run yet; the Editor drains posts in batches, so more would only pile up.
-        static int s_Pending;
+        static int s_TimerIntervalMs;
 
         public static void Attach()
         {
-            if (s_Attached)
+            if (s_Timer != null)
                 return;
-            s_Attached = true;
-            Volatile.Write(ref s_Pending, 0);
-            s_MainContext = SynchronizationContext.Current;
-            s_Focused = InternalEditorUtility.isApplicationActive;
-            EditorApplication.update += WatchFocus;
-            var persisted = SessionState.GetInt(IntervalKey, 0);
-            if (persisted > 0)
-                Set(persisted, true);
+            s_Timer = new Timer(_ => SignalTick?.Invoke(), null, Timeout.Infinite, Timeout.Infinite);
+            s_TimerIntervalMs = 0;
+            IntervalMs = SessionState.GetInt(IntervalKey, 0);
+            EditorApplication.update += OnUpdate;
         }
 
         public static void Detach()
         {
-            if (!s_Attached)
+            if (s_Timer == null)
                 return;
-            s_Attached = false;
-            EditorApplication.update -= WatchFocus;
-            StopTimer();
+            EditorApplication.update -= OnUpdate;
+            s_Timer.Dispose();
+            s_Timer = null;
             // A persisted interval stays in SessionState, so a server turned off and on again restarts it.
             IntervalMs = 0;
         }
@@ -55,49 +61,26 @@ namespace Upipe.Editor
         // reload turns it off.
         public static void Set(int intervalMs, bool persist)
         {
-            StopTimer();
             IntervalMs = intervalMs;
             SessionState.SetInt(IntervalKey, persist ? intervalMs : 0);
-            if (intervalMs > 0 && s_Attached)
-                s_Timer = new Timer(_ => Post(), null, s_Focused ? Timeout.Infinite : intervalMs, intervalMs);
         }
 
-        static void StopTimer()
+        // Main thread, so the timer needs no lock: a command that arrives while it is off signals its own first tick.
+        static void OnUpdate()
         {
-            s_Timer?.Dispose();
-            s_Timer = null;
-        }
-
-        static void WatchFocus()
-        {
-            var focused = InternalEditorUtility.isApplicationActive;
-            if (focused == s_Focused)
+            var interval = InternalEditorUtility.isApplicationActive ? 0 : UnfocusedInterval(IntervalMs, UpipeServer.IsBusy);
+            if (interval > 0)
+                RunPostedWork?.Invoke();
+            if (interval > 0 && IntervalMs > 0)
+                EditorApplication.QueuePlayerLoopUpdate();
+            if (interval == s_TimerIntervalMs)
                 return;
-            s_Focused = focused;
-            s_Timer?.Change(focused ? Timeout.Infinite : IntervalMs, IntervalMs);
+            s_TimerIntervalMs = interval;
+            s_Timer.Change(interval > 0 ? interval : Timeout.Infinite, interval > 0 ? interval : Timeout.Infinite);
         }
 
-        // Timer thread: no Unity APIs here.
-        static void Post()
-        {
-            var context = s_MainContext;
-            if (!s_Attached || context == null || Interlocked.Exchange(ref s_Pending, 1) == 1)
-                return;
-            try
-            {
-                context.Post(_ =>
-                {
-                    Volatile.Write(ref s_Pending, 0);
-                    if (!s_Attached)
-                        return;
-                    MainThreadQueue.Pump();
-                    EditorApplication.QueuePlayerLoopUpdate();
-                }, null);
-            }
-            catch
-            {
-                Volatile.Write(ref s_Pending, 0);
-            }
-        }
+        // 0 leaves the Editor to its own pace.
+        internal static int UnfocusedInterval(int requestedMs, bool busy) =>
+            !busy ? requestedMs : requestedMs > 0 ? Math.Min(requestedMs, BusyIntervalMs) : BusyIntervalMs;
     }
 }

@@ -154,7 +154,7 @@ URL = f"http://127.0.0.1:{PORT}"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def http(path, body=None, headers=None, auth=True, method=None):
+def http(path, body=None, headers=None, auth=True, method=None, base=None):
     """Returns (status, body text); a refused connection is status 0."""
     h = dict(headers or {})
     if auth:
@@ -163,7 +163,7 @@ def http(path, body=None, headers=None, auth=True, method=None):
     if body is not None:
         data = (body if isinstance(body, str) else json.dumps(body)).encode("utf-8")
         h.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(URL + path, data=data, headers=h, method=method)
+    req = urllib.request.Request((base or URL) + path, data=data, headers=h, method=method)
     try:
         with OPENER.open(req, timeout=600) as r:
             return r.status, r.read().decode("utf-8", "replace")
@@ -289,7 +289,7 @@ exec_raw({"argv": ["script", "eval", 'System.AppDomain.CurrentDomain.SetData("up
 check("cli: editor status", 0, cli_ok("command", "--project-path", PROJECT, "editor", "status"))
 check("cli: list groups", 0, cli_ok("command", "--project-path", PROJECT))
 check("cli: list editor group", 0, cli_ok("command", "--project-path", PROJECT, "editor"))
-check("cli: unity list (default full catalog)", 0, cli_ok("list", "--project-path", PROJECT))
+check("cli: unity command lists the catalog", 0, cli_ok("command", "--project-path", PROJECT))
 check("cli: compact catalog", 0, cli_ok("command", "--project-path", PROJECT, "--detail", "compact"))
 check("cli: unity recompile (no changes)", 0, cli_ok("recompile", "--project-path", PROJECT))
 check("cli: no-change recompile skipped domain reload", "kept",
@@ -415,6 +415,8 @@ check("http: wrong token -> 401", 401, code("/api/status", auth=False, headers={
 check("http: Origin -> 403", 403, code("/api/status", headers={"Origin": "http://evil.example"}))
 # The CLI switches Host to localhost:<port> after a refused connection during a reload; any other Host stays refused.
 check("http: Host localhost -> 200", 200, code("/api/status", headers={"Host": f"localhost:{PORT}"}))
+# The CLI retries on localhost, which may be ::1, with its token: nobody else may be able to answer there.
+check("http: the server answers on ::1 too", 200, code("/api/status", headers={"Host": f"localhost:{PORT}"}, base=f"http://[::1]:{PORT}"))
 check("http: other Host -> 400", 400, code("/api/status", headers={"Host": f"rebind.example:{PORT}"}))
 check("http: status ready", "ready", jget(get_json("/api/status"), "status"))
 check("http: status reports non-negative lastTickAgeMs", True,

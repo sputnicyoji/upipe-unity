@@ -178,9 +178,7 @@ namespace Upipe.Editor
             return fields;
         }
 
-        // shortcut: work waits for the next Editor tick, about 10 per second while the Editor is unfocused (macOS,
-        // 2022.3.62). Auto tick posts through UnitySynchronizationContext, which runs on that same tick, so it does
-        // not shorten the wait; find a native wake-up if background latency becomes a problem.
+        // The work runs on the next Editor tick, which is asked for right away: an unfocused Editor takes its time.
         public static Task<object> Run(Func<object> work, CancellationToken cancellation)
         {
             if (s_Rejecting || DomainReloadInProgress || !s_Attached)
@@ -197,6 +195,8 @@ namespace Upipe.Editor
             // Re-check after enqueue so a concurrent Stop/Reload can never leave an item stranded.
             if (s_Rejecting || DomainReloadInProgress || !s_Attached)
                 FailPending(DomainReloadInProgress);
+            else
+                AutoTick.SignalTick?.Invoke();
             return item.Completion.Task;
         }
 

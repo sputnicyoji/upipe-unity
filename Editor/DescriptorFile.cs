@@ -26,6 +26,13 @@ namespace Upipe.Editor
         [DllImport("libc", SetLastError = true)]
         static extern int chmod(string path, int mode);
 
+        // Not open(): that is variadic, and arm64 would not pass the mode where it looks for it.
+        [DllImport("libc", SetLastError = true)]
+        static extern int creat(string path, int mode);
+
+        [DllImport("libc")]
+        static extern int close(int descriptor);
+
         public static string PathFor(string projectPath)
         {
             return Path.Combine(projectPath, "Library", "Pipeline", ".unity-pipeline-port");
@@ -40,10 +47,11 @@ namespace Upipe.Editor
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
-                File.WriteAllText(temp, string.Empty);
-                if (!RestrictToOwner(temp))
+                // Owner-only from the start: a handle someone opened before a later restriction would still read the token.
+                // Restricting it again catches a file system that ignored the mode.
+                if (!CreateOwnerOnly(temp) || !RestrictToOwner(temp))
                 {
-                    File.Delete(temp);
+                    TryDelete(temp);
                     Debug.LogError($"[Upipe] Could not restrict permissions on {temp}; descriptor not written, clients cannot connect.");
                     return false;
                 }
@@ -155,6 +163,14 @@ namespace Upipe.Editor
             }
         }
 
+        internal static bool CreateOwnerOnly(string path)
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                return WindowsAcl.CreateForCurrentUser(path);
+            var descriptor = creat(path, OwnerReadWrite);
+            return descriptor >= 0 && close(descriptor) == 0;
+        }
+
         static bool RestrictToOwner(string path)
         {
             try
@@ -182,11 +198,26 @@ namespace Upipe.Editor
             const uint SddlRevision1 = 1;
             const uint MoveFileReplaceExisting = 0x1;
             const uint MoveFileWriteThrough = 0x8;
+            const uint GenericWrite = 0x40000000;
+            const uint CreateNew = 1;
+            const uint FileAttributeNormal = 0x80;
+
+            [StructLayout(LayoutKind.Sequential)]
+            struct SecurityAttributes
+            {
+                public int Length;
+                public IntPtr SecurityDescriptor;
+                public int InheritHandle;
+            }
 
             static string s_UserSid;
 
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
             static extern bool MoveFileExW(string existing, string target, uint flags);
+
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            static extern IntPtr CreateFileW(string name, uint access, uint share, ref SecurityAttributes security, uint disposition,
+                uint flags, IntPtr template);
 
             [DllImport("kernel32.dll")]
             static extern IntPtr GetCurrentProcess();
@@ -250,7 +281,21 @@ namespace Upipe.Editor
                 }
             }
 
-            internal static bool RestrictToCurrentUser(string path)
+            internal static bool RestrictToCurrentUser(string path) => WithOwnerOnlyDescriptor(descriptor =>
+                GetSecurityDescriptorDacl(descriptor, out var present, out var dacl, out _)
+                && present
+                && SetNamedSecurityInfoW(path, SeFileObject, DaclSecurityInformation | ProtectedDaclSecurityInformation,
+                    IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero) == 0);
+
+            // A new, empty file that never had the folder's inherited entries.
+            internal static bool CreateForCurrentUser(string path) => WithOwnerOnlyDescriptor(descriptor =>
+            {
+                var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), SecurityDescriptor = descriptor };
+                var handle = CreateFileW(path, GenericWrite, 0, ref security, CreateNew, FileAttributeNormal, IntPtr.Zero);
+                return handle != new IntPtr(-1) && CloseHandle(handle);
+            });
+
+            static bool WithOwnerOnlyDescriptor(Func<IntPtr, bool> use)
             {
                 var sid = CurrentUserSid();
                 if (sid == null
@@ -258,10 +303,7 @@ namespace Upipe.Editor
                     return false;
                 try
                 {
-                    return GetSecurityDescriptorDacl(descriptor, out var present, out var dacl, out _)
-                        && present
-                        && SetNamedSecurityInfoW(path, SeFileObject, DaclSecurityInformation | ProtectedDaclSecurityInformation,
-                            IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero) == 0;
+                    return use(descriptor);
                 }
                 finally
                 {

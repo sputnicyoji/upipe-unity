@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -30,6 +31,11 @@ namespace Upipe.Editor.Tests
             Assert.AreEqual(3000, UpipeServer.TimeoutMilliseconds(null, new JObject { ["timeout"] = "3" }, 30));
             Assert.AreEqual(30000, UpipeServer.TimeoutMilliseconds(null, new JObject { ["timeout"] = "0" }, 30));
             Assert.AreEqual(int.MaxValue / 1000 * 1000, UpipeServer.TimeoutMilliseconds(null, new JObject { ["timeout"] = "99999999999" }, 30));
+            // The unity CLI's skill docs give eval's timeout in milliseconds; read as seconds, a hung script would hold on for hours.
+            var from = CommandRegistry.Find("script", "eval").TimeoutIsMillisecondsFrom;
+            Assert.AreEqual(15000, UpipeServer.TimeoutMilliseconds(null, new JObject { ["timeout"] = "15000" }, 30, from));
+            Assert.AreEqual(60000, UpipeServer.TimeoutMilliseconds(null, new JObject { ["timeout"] = "60" }, 30, from));
+            Assert.AreEqual(1200000, UpipeServer.TimeoutMilliseconds(null, new JObject { ["timeout"] = "1200" }, 600), "seconds for every other command");
         }
 
         // `unity status --until-ready` follows the catalog route, not /api/status: 503 there keeps it waiting.
@@ -80,6 +86,7 @@ namespace Upipe.Editor.Tests
 #endif
             var descriptor = DescriptorFile.PathFor(UpipeServer.ProjectPath);
             var port = (int)JObject.Parse(File.ReadAllText(descriptor))["port"];
+            var token = CurrentToken();
             try
             {
                 UpipeServer.Stop();
@@ -93,6 +100,7 @@ namespace Upipe.Editor.Tests
             }
             Assert.IsTrue(UpipeServer.IsRunning);
             Assert.AreEqual(port, (int)JObject.Parse(File.ReadAllText(descriptor))["port"]);
+            Assert.AreEqual(token, CurrentToken(), "a CLI command that spans a reload keeps using its token");
             Assert.IsTrue(CanConnect(port));
         }
 
@@ -126,9 +134,11 @@ namespace Upipe.Editor.Tests
             Assert.AreEqual(port, (int)JObject.Parse(File.ReadAllText(descriptor))["port"]);
         }
 
-        // Several Editors share 7800-7849: when the port this session used is taken, the server moves to a free one.
-        [Test]
-        public void ATakenPortMovesTheServerToAFreeOne()
+        // Several Editors share 7800-7849: when the port this session used is taken, the server moves to a free one. ::1
+        // counts too, because the unity CLI retries there with its token; whoever holds the port may have seen the old one.
+        [TestCase("127.0.0.1")]
+        [TestCase("::1")]
+        public void ATakenPortMovesTheServerToAFreeOneWithANewToken(string address)
         {
             Assume.That(UpipeServer.IsRunning, "the server is disabled in this Editor");
 #if UPIPE_TEST_FRAMEWORK
@@ -136,7 +146,8 @@ namespace Upipe.Editor.Tests
 #endif
             var descriptor = DescriptorFile.PathFor(UpipeServer.ProjectPath);
             var port = (int)JObject.Parse(File.ReadAllText(descriptor))["port"];
-            var blocker = new TcpListener(IPAddress.Loopback, port);
+            var token = CurrentToken();
+            var blocker = new TcpListener(IPAddress.Parse(address), port);
             int moved;
             try
             {
@@ -146,6 +157,7 @@ namespace Upipe.Editor.Tests
                 Assert.IsTrue(UpipeServer.IsRunning);
                 moved = (int)JObject.Parse(File.ReadAllText(descriptor))["port"];
                 Assert.AreNotEqual(port, moved);
+                Assert.AreNotEqual(token, CurrentToken());
                 Assert.IsTrue(CanConnect(moved));
             }
             finally
@@ -156,6 +168,29 @@ namespace Upipe.Editor.Tests
                 UpipeServer.Start();
             }
             Assert.AreEqual(port, (int)JObject.Parse(File.ReadAllText(descriptor))["port"]);
+        }
+
+        static string CurrentToken() =>
+            (string)JObject.Parse(File.ReadAllText(DescriptorFile.PathFor(UpipeServer.ProjectPath)))["evalToken"];
+
+        // Restricting the file after creating it leaves a moment in which another user can open it and read the token later.
+        [Test]
+        public void DescriptorTempFileIsOwnerOnlyFromTheStart()
+        {
+            Assume.That(Application.platform != RuntimePlatform.WindowsEditor, "the Windows ACL has its own test");
+            var path = Path.GetTempFileName();
+            File.Delete(path);
+            try
+            {
+                Assert.IsTrue(DescriptorFile.CreateOwnerOnly(path));
+                var start = new ProcessStartInfo("/bin/ls", "-l \"" + path + "\"") { UseShellExecute = false, RedirectStandardOutput = true };
+                using (var process = Process.Start(start))
+                    StringAssert.StartsWith("-rw-------", process.StandardOutput.ReadToEnd());
+            }
+            finally
+            {
+                File.Delete(path);
+            }
         }
 
 #if UPIPE_TEST_FRAMEWORK
@@ -275,6 +310,9 @@ namespace Upipe.Editor.Tests
             var path = Path.Combine(UpipeServer.ProjectPath, "Temp", "upipe-acl-test-" + Guid.NewGuid().ToString("N"), ".unity-pipeline-port");
             try
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                Assert.IsTrue(DescriptorFile.CreateOwnerOnly(path));
+                AssertOwnerOnly(path); // before Write restricts it a second time
                 Assert.IsTrue(DescriptorFile.Write(path, new JObject { ["pid"] = 1 }));
                 AssertOwnerOnly(path);
                 File.Delete(path);
@@ -348,6 +386,35 @@ namespace Upipe.Editor.Tests
                 StringAssert.Contains("close", (response.Headers["Connection"] ?? "").ToLowerInvariant());
             }
         }
+
+#if UPIPE_TEST_FRAMEWORK
+        // `unity mcp` polls test status through the reload of entering Play Mode and gives the run up on a 503.
+        [TestCase("running", 200)]
+        [TestCase("completed", 503)]
+        public void TestStatusStaysOkDuringDomainReloadOnlyWhileARunIsGoing(string state, int expected)
+        {
+            Assume.That(!TestCommands.IsRunning, "these tests run through Upipe's own test run");
+            var run = typeof(TestCommands).GetField("s_Run", BindingFlags.Static | BindingFlags.NonPublic);
+            var savedRun = run.GetValue(null);
+            var savedQueue = MainThreadQueue.CaptureTestState();
+            try
+            {
+                run.SetValue(null, new JObject { ["status"] = state, ["phase"] = "PlayMode", ["results"] = new JArray() });
+                MainThreadQueue.MarkDomainReloading();
+                var (status, body) = UpipeServer.StopFailureReply(CommandRegistry.Find("test", "status"), echoCommand: false, bound: new BindResult(), echoParameters: false);
+                Assert.AreEqual(expected, status);
+                if (expected == 200)
+                    Assert.AreEqual("running", (string)body["result"]["status"]);
+            }
+            finally
+            {
+                run.SetValue(null, savedRun);
+                MainThreadQueue.RestoreTestState(savedQueue);
+                if (savedQueue.Attached)
+                    MainThreadQueue.Pump();
+            }
+        }
+#endif
 
         [Test]
         public void RecompileStatusStaysOkDuringDomainReloadWhileOtherCommandsReturn503()

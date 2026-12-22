@@ -5,6 +5,22 @@ All notable changes to this package are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-22
+
+### Changed
+- An unfocused Editor no longer slows commands down. The server asks Unity for ticks while a command, job, test run or recompile is going, and stops when it is done. On macOS with 2022.3.62 an `eval` went from about 170 ms to at most 20 ms over HTTP, and a run of two small tests from 6.7 s to 0.9 s; in a minimized Editor on Windows 11 an `eval` went from about 99 ms to 3 ms.
+- `editor set_auto_tick` now does what it says: it uses the same tick request, so an unfocused Editor ticks at the requested interval.
+- The server advertises `exec.commandTimeouts`, so a unity CLI that knows it (1.0.1 does) no longer cuts every command off after 30 s: the command's own `timeout-ms`, `timeout` or default applies (600 s for `test run`) unless `--timeout` is given.
+- `script eval` reads a `timeout` of 1000 or more as milliseconds, the way the unity CLI's skill docs write it.
+
+### Fixed
+- An asynchronous `test run` through `unity mcp` (CLI 1.0.1 and later) could fail although the run went on: the CLI polls `test status`, and one `503 domain_reload` while the Editor entered Play Mode ended the call. `test status` now answers with the running state during a reload, as `script recompile_status` does.
+
+### Security
+- The server also listens on `::1`, and a port counts as taken when either loopback address is. The unity CLI retries on `localhost` with its bearer token when `127.0.0.1` refuses, and another local process could be answering there.
+- The bearer token is replaced when the server has to move to another port.
+- The descriptor's temporary file is owner-only from the moment it is created, instead of being restricted just before the token is written.
+
 ## [0.3.5] - 2026-11-27
 
 ### Fixed

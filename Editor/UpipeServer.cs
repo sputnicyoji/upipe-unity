@@ -28,7 +28,7 @@ namespace Upipe.Editor
     [InitializeOnLoad]
     internal static class UpipeServer
     {
-        internal const string FallbackVersion = "0.3.5";
+        internal const string FallbackVersion = "0.3.6";
         public static string Version { get; private set; } = FallbackVersion;
 
         const int FirstPort = 7800;
@@ -44,10 +44,12 @@ namespace Upipe.Editor
         const string TokenKey = "Upipe.Token";
         const string PortKey = "Upipe.Port";
         const string StartedAtKey = "Upipe.StartedAt";
+        // exec.commandTimeouts: the unity CLI (1.0.1) then sends no timeout of its own unless --timeout is given, so a command's
+        // parameter or default applies instead of a flat 30 s.
 #if UPIPE_TEST_FRAMEWORK
-        static readonly string[] s_Capabilities = { "exec.argv", "tests.camelCase" };
+        static readonly string[] s_Capabilities = { "exec.argv", "exec.commandTimeouts", "tests.camelCase" };
 #else
-        static readonly string[] s_Capabilities = { "exec.argv" };
+        static readonly string[] s_Capabilities = { "exec.argv", "exec.commandTimeouts" };
 #endif
         static readonly string[] s_Details = { "full", "compact", "tags", "groups" };
         static readonly string[] s_Sorts = { "name", "package" };
@@ -112,6 +114,13 @@ namespace Upipe.Editor
         // HTTP requests being answered right now, so `editor quit` can wait for its own reply to go out.
         internal static int RequestsInFlight => Volatile.Read(ref s_RequestsInFlight);
         static int s_LiveJobThreads;
+        // Something waits for the main thread or works on it, so an unfocused Editor should not slow down.
+        internal static bool IsBusy => Volatile.Read(ref s_ExecInFlight) > 0 || Volatile.Read(ref s_LiveJobThreads) > 0 ||
+            !MainThreadQueue.Settled || RecompileCommands.IsRunning
+#if UPIPE_TEST_FRAMEWORK
+            || TestCommands.IsRunning
+#endif
+            ;
         static CancellationTokenSource s_Shutdown;
         static bool s_LifecycleHooked;
         static readonly bool s_IsSecondaryProcess;
@@ -154,8 +163,6 @@ namespace Upipe.Editor
 
         static void EnsureSessionMetadata()
         {
-            if (string.IsNullOrEmpty(s_Token))
-                s_Token = GetOrCreateToken();
             if (string.IsNullOrEmpty(s_StartedAt))
             {
                 s_StartedAt = SessionState.GetString(StartedAtKey, "");
@@ -272,11 +279,14 @@ namespace Upipe.Editor
             Debug.Log($"[Upipe] HTTP server listening on 127.0.0.1:{port}");
         }
 
-        // Kept in SessionState so the token survives domain reloads within one Editor session.
-        static string GetOrCreateToken()
+        // Kept in SessionState across domain reloads, because a unity CLI command that spans one never re-reads the
+        // descriptor. A port move strands that command anyway, and whoever took the port may have seen the token.
+        // shortcut: a process that takes the port only while a reload leaves it free, then lets go, keeps a working token;
+        // keeping the port bound through the reload costs every recompile time, revisit if shared machines need it.
+        static string SessionToken(bool samePort)
         {
             var token = SessionState.GetString(TokenKey, "");
-            if (token.Length > 0)
+            if (samePort && token.Length > 0)
                 return token;
             var bytes = new byte[32];
             using (var random = RandomNumberGenerator.Create())
@@ -302,6 +312,7 @@ namespace Upipe.Editor
                     Thread.Sleep(20);
                 if (listener == null)
                     continue;
+                s_Token = SessionToken(port == preferred);
                 s_Listener = listener;
                 s_Port = port;
                 s_LocalhostPrefix = localhostPrefix;
@@ -312,7 +323,8 @@ namespace Upipe.Editor
             return false;
         }
 
-        // A started listener on the port, or null if it is taken.
+        // A started listener on the port, on 127.0.0.1 and ::1, or null if either is taken: the unity CLI retries on
+        // localhost with its token when 127.0.0.1 refuses, so nobody else may answer there.
         static HttpListener TryListen(int port, out object localhostPrefix)
         {
             localhostPrefix = null;
@@ -320,6 +332,8 @@ namespace Upipe.Editor
             listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             if (s_MonoEndPointManager == null)
                 listener.Prefixes.Add($"http://localhost:{port}/");
+            else if (HasIPv6Loopback())
+                listener.Prefixes.Add($"http://[::1]:{port}/");
             try
             {
                 listener.Start();
@@ -342,44 +356,57 @@ namespace Upipe.Editor
             }
         }
 
-        static object GetMonoLoopbackEndPointListener(int port)
+        static bool HasIPv6Loopback()
+        {
+            try
+            {
+                using (var socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp))
+                    socket.Bind(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+                return true;
+            }
+            catch (SocketException)
+            {
+                return false;
+            }
+        }
+
+        // Mono's listeners for the port on 127.0.0.1 and ::1; empty on another runtime.
+        static List<object> GetMonoLoopbackListeners(int port)
         {
             var map = s_MonoEndPointManager?.GetField("ip_to_endpoints", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null) as Hashtable;
             if (map == null)
-                return null;
+                return new List<object>();
             lock (map)
-            {
-                var ports = map[IPAddress.Loopback] as Hashtable;
-                return ports?[port];
-            }
+                return new[] { IPAddress.Loopback, IPAddress.IPv6Loopback }
+                    .Select(address => (map[address] as Hashtable)?[port]).Where(l => l != null).ToList();
         }
 
         static object ConfigureMonoLoopbackListener(HttpListener listener, int port)
         {
-            if (s_MonoEndPointManager == null)
-                return null;
-            var endpointListener = GetMonoLoopbackEndPointListener(port);
-            if (endpointListener == null)
+            var endpointListeners = GetMonoLoopbackListeners(port);
+            if (endpointListeners.Count == 0)
                 return null;
             try
             {
                 // Prevent child processes spawned with UseShellExecute=false from inheriting the listening socket handle
                 // on Windows (otherwise a child process keeps the port bound across domain reloads).
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                {
-                    var sock = endpointListener.GetType().GetField("sock", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(endpointListener) as Socket;
-                    if (sock != null)
-                        SetHandleInformation(sock.Handle, HandleFlagInherit, 0);
-                }
-                // Mono binds http://localhost:<port>/ only to ::1 (Dns.GetHostAddresses("localhost")[0]), leaving 127.0.0.1
-                // without a localhost prefix. Registering localhost directly on the IPv4 EndPointListener accepts
+                    foreach (var endpointListener in endpointListeners)
+                    {
+                        var sock = endpointListener.GetType().GetField("sock", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(endpointListener) as Socket;
+                        if (sock != null)
+                            SetHandleInformation(sock.Handle, HandleFlagInherit, 0);
+                    }
+                // Mono binds http://localhost:<port>/ to whatever address localhost resolves to first, or to every interface
+                // when it does not resolve. Registering localhost on the two loopback listeners instead accepts
                 // `Host: localhost:<port>` when the unity CLI falls back to localhost after ECONNREFUSED on reload.
                 var prefixType = typeof(HttpListener).Assembly.GetType("System.Net.ListenerPrefix");
                 if (prefixType == null)
                     return null;
                 var prefix = Activator.CreateInstance(prefixType, new object[] { $"http://localhost:{port}/" });
-                var addPrefix = endpointListener.GetType().GetMethod("AddPrefix", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                addPrefix?.Invoke(endpointListener, new object[] { prefix, listener });
+                foreach (var endpointListener in endpointListeners)
+                    endpointListener.GetType().GetMethod("AddPrefix", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                        ?.Invoke(endpointListener, new object[] { prefix, listener });
                 return prefix;
             }
             catch (Exception)
@@ -394,11 +421,9 @@ namespace Upipe.Editor
                 return;
             try
             {
-                var endpointListener = GetMonoLoopbackEndPointListener(port);
-                if (endpointListener == null)
-                    return;
-                var removePrefix = endpointListener.GetType().GetMethod("RemovePrefix", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                removePrefix?.Invoke(endpointListener, new object[] { localhostPrefix, listener });
+                foreach (var endpointListener in GetMonoLoopbackListeners(port))
+                    endpointListener.GetType().GetMethod("RemovePrefix", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                        ?.Invoke(endpointListener, new object[] { localhostPrefix, listener });
             }
             catch (Exception)
             {
@@ -683,8 +708,8 @@ namespace Upipe.Editor
 
         const string SettlingDetails = "The Editor is still importing or compiling after startup. Retry once /api/status reports ready.";
 
-        // The unity CLI never reads the body of /api/status: it calls an Editor `ready` when /api/commands answers 2xx
-        // and `starting` (what `status --until-ready` keeps waiting on) when it answers 503.
+        // How `unity status` tells `ready` from `starting` (what `--until-ready` keeps waiting on): CLI 1.0.0-beta.13 looks
+        // only at whether /api/commands answers 2xx or 503, CLI 1.0.1 reads `status` in the body of /api/status instead.
         internal static (int, JObject) CatalogReply(bool settled, NameValueCollection query)
         {
             return settled ? Catalog(query) : (503, Busy("settling", SettlingDetails));
@@ -958,7 +983,7 @@ namespace Upipe.Editor
             if (!command.MainThreadRequired && Volatile.Read(ref s_LiveJobThreads) >= JobManager.MaxUnfinishedJobs)
                 return (429, WithCommand(Failure("Too Many Requests",
                     $"{JobManager.MaxUnfinishedJobs} job worker threads are still running; wait for hung jobs to exit."), command, echoCommand));
-            var timeout = TimeoutMilliseconds(null, bound.Values, 0);
+            var timeout = TimeoutMilliseconds(null, bound.Values, 0, command.TimeoutIsMillisecondsFrom);
             JObject job;
             try
             {
@@ -1013,7 +1038,7 @@ namespace Upipe.Editor
         static (int, JObject) Run(CommandEntry command, BindResult bound, int? requestTimeout, bool echoCommand, bool echoParameters)
         {
             JObject reply;
-            var timeout = TimeoutMilliseconds(requestTimeout, bound.Values, command.DefaultTimeoutSeconds);
+            var timeout = TimeoutMilliseconds(requestTimeout, bound.Values, command.DefaultTimeoutSeconds, command.TimeoutIsMillisecondsFrom);
             var refusal = Refusal(command, bound, echoCommand);
             if (refusal != null)
                 return refusal.Value;
@@ -1078,16 +1103,24 @@ namespace Upipe.Editor
         {
             if (MainThreadQueue.DomainReloadInProgress)
             {
-                // `unity recompile` (1.0.0-beta.13) aborts on HTTP 503 while polling `recompile_status`; serve the
-                // current snapshot as 200 during reload teardown so CLI keeps polling, while other commands stay 503.
+                // `unity recompile` (1.0.0-beta.13) gives up on an HTTP 503 while it polls `recompile_status`, and so does
+                // `unity mcp` (1.0.1) polling `test status` for a run that enters Play Mode: answer those two with the
+                // current state as 200, so the CLI keeps polling, while other commands stay 503.
+                JObject polled = null;
                 if (command.FullName == "script recompile_status")
+                    polled = RecompileCommands.Current;
+#if UPIPE_TEST_FRAMEWORK
+                else if (command.FullName == "test status" && TestCommands.IsRunning)
+                    polled = TestCommands.Status((string)bound?.Values["detail"] ?? "full");
+#endif
+                if (polled != null)
                 {
-                    var compiling = new JObject { ["success"] = true };
-                    WithCommand(compiling, command, echoCommand);
-                    compiling["result"] = RecompileCommands.Current;
+                    var snapshot = new JObject { ["success"] = true };
+                    WithCommand(snapshot, command, echoCommand);
+                    snapshot["result"] = polled;
                     if (echoParameters && bound != null)
-                        compiling["parameters"] = bound.Values;
-                    return (200, compiling);
+                        snapshot["parameters"] = bound.Values;
+                    return (200, snapshot);
                 }
                 return (503, WithCommand(Busy("domain_reload", new EditorReloadingException().Message), command, echoCommand));
             }
@@ -1101,14 +1134,16 @@ namespace Upipe.Editor
         // default. A `timeout-ms` parameter comes before `timeout`: the unity CLI's skill docs give eval timeouts in ms.
         // The CLI always sends a request timeout (30000 by default, 60000 from `unity mcp`), so the parameters only
         // decide for clients that leave it out.
-        internal static int TimeoutMilliseconds(int? requestTimeout, JObject parameters, int defaultSeconds)
+        internal static int TimeoutMilliseconds(int? requestTimeout, JObject parameters, int defaultSeconds, long millisecondsFrom = long.MaxValue)
         {
             if (requestTimeout.HasValue)
                 return requestTimeout.Value;
             if (long.TryParse(parameters["timeout-ms"]?.ToString(), out var milliseconds) && milliseconds > 0)
                 return (int)Math.Min(milliseconds, int.MaxValue);
             if (long.TryParse(parameters["timeout"]?.ToString(), out var seconds) && seconds > 0)
-                return (int)(Math.Min(seconds, int.MaxValue / 1000L) * 1000); // saturate instead of overflowing
+                return seconds >= millisecondsFrom
+                    ? (int)Math.Min(seconds, int.MaxValue)
+                    : (int)(Math.Min(seconds, int.MaxValue / 1000L) * 1000); // saturate instead of overflowing
             return defaultSeconds * 1000;
         }
 

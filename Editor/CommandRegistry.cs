@@ -44,6 +44,8 @@ namespace Upipe.Editor
         public bool WaitsForSettle;
         // Used when neither the request's top-level timeout nor a `timeout` parameter is given.
         public int DefaultTimeoutSeconds = 60;
+        // A `timeout` parameter from this value up is read as milliseconds instead of seconds.
+        public long TimeoutIsMillisecondsFrom = long.MaxValue;
         public bool ReadOnly;
         public Func<JObject, object> Handler;
         // Used instead of Handler when set: the context's token is cancelled when the request times out, so a handler
