@@ -1132,8 +1132,8 @@ namespace Upipe.Editor
 
         // Order from the docs: the request's timeout (ms), then the command's own `timeout` parameter (s), then its
         // default. A `timeout-ms` parameter comes before `timeout`: the unity CLI's skill docs give eval timeouts in ms.
-        // The CLI always sends a request timeout (30000 by default, 60000 from `unity mcp`), so the parameters only
-        // decide for clients that leave it out.
+        // CLI 1.0.0-beta.13 always sends a request timeout (30000 by default, 60000 from `unity mcp`), so the parameters
+        // only decide for clients that leave it out, as CLI 1.0.1 does without --timeout.
         internal static int TimeoutMilliseconds(int? requestTimeout, JObject parameters, int defaultSeconds, long millisecondsFrom = long.MaxValue)
         {
             if (requestTimeout.HasValue)
